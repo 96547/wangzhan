@@ -84,31 +84,22 @@ class CouponGuides extends HTMLElement {
     this.shop=dealPlatforms.find(p=>p.id===this.getAttribute('shop'));
     if(!this.shop)return;
     this.urls=[];
-    this.cards=guideRecipes[this.shop.id].map((r,i)=>seedGuide(this.shop,r,i));
+    const published=guideSnapshot[this.shop.id];
+    this.editor=false;
+    this.cards=published?.cards || guideRecipes[this.shop.id].map((r,i)=>seedGuide(this.shop,r,i));
+    this.version=published?.version || '';
     this.addEventListener('input',this);
     this.addEventListener('change',this);
     this.addEventListener('click',this);
-    let remote;
+    this.paint();
+    // Pages is read-only. Do not block first paint on cross-origin requests or IndexedDB.
     try{
-      remote=await guideRequest('/api/guides/'+this.shop.id);
-      this.editor=remote.editor;this.version=remote.version;
-      if(remote.cards)this.cards=remote.cards;
-    }catch{this.offline=true}
-    if(!this.isConnected)return;
-    try{
-      this.db=await guideDatabase();
-      const saved=await new Promise((resolve,reject)=>{
-        const req=this.db.transaction('cards').objectStore('cards').getAll();
-        req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);
-      });
-      if(!this.isConnected){this.db.close();return}
-      for(const card of saved.filter(c=>c.id.startsWith(this.shop.id+'-'))){
-        if(remote && (!this.editor || (remote.cards && card.baseVersion!==this.version)))continue;
-        const i=this.cards.findIndex(c=>c.id===card.id);
-        if(i<0)this.cards.push(card);else this.cards[i]=card;
-      }
-    }catch{this.storageFailed=true}
-    if(this.isConnected)this.paint();
+      const remote=await guideRequest('/api/guides/'+this.shop.id);
+      if(!this.isConnected || !remote.cards?.length || remote.version===this.version)return;
+      this.cards=remote.cards;
+      this.version=remote.version;
+      this.paint();
+    }catch{/* Keep the published steps if the update service is unreachable. */}
   }
   disconnectedCallback(){this.releaseImages();this.db?.close()}
   releaseImages(){for(const url of this.urls||[])URL.revokeObjectURL(url);this.urls=[]}
@@ -125,7 +116,9 @@ class CouponGuides extends HTMLElement {
   }
   stepHtml(step,i,length){
     let shot='<canvas width="360" height="720" role="img" aria-label="步骤示意图"></canvas>';
-    if(step.imageKey && /^[a-f0-9]{64}$/.test(step.imageKey))shot='<img referrerpolicy="no-referrer" src="https://shopping-guide-96547.nicebutton17.chatgpt.site/api/guide-images/'+step.imageKey+'" alt="步骤截图">';
+    if(step.imageKey && /^[a-f0-9]{64}$/.test(step.imageKey)){
+      shot='<img decoding="async" loading="lazy" referrerpolicy="no-referrer" data-key="'+step.imageKey+'" src="'+guideImageURL(step.imageKey)+'" alt="'+guideEscape(step.title)+'步骤截图">';
+    }
     if(step.image){const url=URL.createObjectURL(step.image);this.urls.push(url);shot='<img src="'+url+'" alt="已上传的步骤截图">'}
     const title=guideEscape(step.title),note=guideEscape(step.note);
     const file=this.editing?`<label class="upload-shot">更换图片<input type="file" accept="image/*" aria-label="更换第 ${i+1} 张图片"></label>`:'';
@@ -158,8 +151,31 @@ class CouponGuides extends HTMLElement {
       <div class="guide-list" role="region" aria-label="教程卡片" tabindex="0">${this.cards.map((card,c)=>this.cardHtml(card,c)).join('')}
         <a class="blue" href="${this.shop.url}" target="_blank" rel="noopener">打开${this.shop.name}官网</a>
       </div>`;
-    if(this.offline)this.status('暂时无法加载最新教程，当前显示内置指南。');
-    else if(this.editor)this.status(this.storageFailed?'浏览器存储不可用。':this.editing?'编辑后点击“发布到网址”即可分享。':'预览模式');
+    if(this.editor)this.status(this.storageFailed?'浏览器存储不可用。':this.editing?'编辑后点击“发布到网址”即可分享。':'预览模式');
+    for(const img of this.querySelectorAll('img[data-key]')){
+      const key=img.dataset.key;
+      let fallback=guidePhotos.has(key);
+      img.onerror=()=>{
+        if(fallback){
+          fallback=false;
+          img.src=guideOrigin+'/api/guide-images/'+key;
+          return;
+        }
+        const frame=img.closest('.step-frame');
+        frame.removeAttribute('data-zoom');
+        frame.setAttribute('aria-label','重新加载步骤截图');
+        frame.textContent='图片加载失败，点击重试';
+        frame.onclick=event=>{
+          event.stopPropagation();
+          frame.onclick=null;
+          frame.setAttribute('data-zoom','');
+          frame.setAttribute('aria-label','放大步骤截图');
+          fallback=guidePhotos.has(key);
+          img.src=guideImageURL(key);
+          frame.replaceChildren(img);
+        };
+      };
+    }
     this.querySelector('.guide-list').scrollTop=scrollTop;
     this.querySelectorAll('.guide-track').forEach((track,i)=>{
       const steps=[...track.children];
